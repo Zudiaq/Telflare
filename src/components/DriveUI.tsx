@@ -2691,6 +2691,8 @@ export const DriveUI: React.FC = () => {
   }, [activeFile, playTrack]);
   const [renameModal, setRenameModal] = useState<{ item: any, newName: string } | null>(null);
   const [isClosingRenameModal, setIsClosingRenameModal] = useState(false);
+  const isRenamingRef = useRef(false);
+  const renameCloseTimerRef = useRef<number | null>(null);
   const openSettingsModal = () => {
     if (settingsCloseTimerRef.current !== null) {
       window.clearTimeout(settingsCloseTimerRef.current);
@@ -2720,11 +2722,56 @@ export const DriveUI: React.FC = () => {
   };
 
   const closeRenameModal = () => {
+    if (renameCloseTimerRef.current) {
+      window.clearTimeout(renameCloseTimerRef.current);
+    }
     setIsClosingRenameModal(true);
-    setTimeout(() => {
+    renameCloseTimerRef.current = window.setTimeout(() => {
       setRenameModal(null);
       setIsClosingRenameModal(false);
-    }, 200);
+      renameCloseTimerRef.current = null;
+    }, 180);
+  };
+
+  const submitRename = async () => {
+    if (!renameModal || isRenamingRef.current) return;
+    const cleanName = renameModal.newName.trim();
+    if (!cleanName || cleanName === renameModal.item?.item?.name) return;
+
+    isRenamingRef.current = true;
+    const targetEntry = renameModal.item;
+    const currentPath = pathStack.map(f => f.name).join('/');
+    // Close modal immediately so Enter/double-click never re-opens or double-submits
+    closeRenameModal();
+
+    // Optimistic 0ms UI + cache rename before waiting on Telegram RPC
+    const rootFolder = pathStackRef.current[0] || pathStack[0];
+    const rawChanId = targetEntry.type === 'file'
+      ? (targetEntry.item?.parts?.[0]?.channelId || pathStackRef.current[1]?.channelId || zudRootChannelId)
+      : (targetEntry.item?.channelId || pathStackRef.current[1]?.channelId);
+    const chanIdStr = String(rawChanId?.value ?? rawChanId ?? '');
+    const chanFolder = rootFolder ? Object.values(rootFolder.folders).find(
+      f => channelNumericId(String(f.channelId || f.id)) === channelNumericId(chanIdStr) || String(f.id) === chanIdStr
+    ) : undefined;
+    const isRootChan = targetEntry.type === 'folder' && targetEntry.item?.channelId && targetEntry.item?.id === String(targetEntry.item.channelId);
+
+    if (!isRootChan && chanIdStr) {
+      await applyCacheRename(chanIdStr, chanFolder, targetEntry, cleanName, filesMapRef.current);
+      syncFolderStack();
+    }
+
+    try {
+      const ok = await renameItem(targetEntry, cleanName, currentPath);
+      if (!ok) {
+        setToastMessage({
+          title: 'Rename Failed',
+          message: `Could not rename "${targetEntry.item?.name || 'item'}" on Telegram.`,
+          type: 'error',
+        });
+      }
+    } finally {
+      isRenamingRef.current = false;
+    }
   };
 
   // Selection & Clipboard
@@ -3214,7 +3261,7 @@ export const DriveUI: React.FC = () => {
             syncFolderStack();
             return;
           }
-          await applyCacheRename(targetChan?.channelId || mutation.channelId, targetChan, mutation.item, mutation.newName, filesMapRef.current);
+          await applyCacheRename(targetChan?.channelId || mutation.channelId, targetChan, mutation.item, mutation.newName, filesMapRef.current, mutation.newParts);
           syncFolderStack();
           return;
         }
@@ -7401,7 +7448,9 @@ export const DriveUI: React.FC = () => {
                 
                 if (!searchQuery) return null;
 
-                const currentFolderId = currentFolder?.id || 'root';
+                const baseRealStack = pathStack.filter(p => !p.id?.startsWith('search:'));
+                const activeRealFolder = baseRealStack[baseRealStack.length - 1] || currentFolder;
+                const currentFolderId = activeRealFolder?.id || 'root';
                 const currentFolderResults = searchResults.filter(r => r.path.some(p => p.id === currentFolderId) || (r.type === 'folder' && r.item.id === currentFolderId));
                 const cloudResults = searchResults.filter(r => !currentFolderResults.includes(r));
 
@@ -7465,9 +7514,9 @@ export const DriveUI: React.FC = () => {
                         {currentFolderResults.length > 0 && (
                           <button
                             onClick={() => {
-                              const f = createFakeFolder(currentFolderResults, `Search in ${currentFolder?.name}: ${searchQuery}`, `search:folder:${currentFolderId}:${searchQuery}`);
+                              const f = createFakeFolder(currentFolderResults, `Search in ${activeRealFolder?.name || 'Folder'}: ${searchQuery}`, `search:folder:${currentFolderId}:${searchQuery}`);
                               setCurrentFolder(f);
-                              setPathStack([...pathStack, f]);
+                              setPathStack([...baseRealStack, f]);
                               closeSearchModal();
                             }}
                             className="w-full mt-2 py-2.5 text-center text-sm font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-xl transition-colors flex items-center justify-center gap-2"
@@ -7490,7 +7539,7 @@ export const DriveUI: React.FC = () => {
                             onClick={() => {
                               const f = createFakeFolder(cloudResults, `Global Search: ${searchQuery}`, `search:cloud:${currentFolderId}:${searchQuery}`);
                               setCurrentFolder(f);
-                              setPathStack([...pathStack, f]);
+                              setPathStack([...baseRealStack, f]);
                               closeSearchModal();
                             }}
                             className="w-full mt-2 py-2.5 text-center text-sm font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-xl transition-colors flex items-center justify-center gap-2"
@@ -7784,13 +7833,11 @@ export const DriveUI: React.FC = () => {
                 placeholder="New Name"
                 className="w-full bg-gray-100 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700 rounded-xl px-4 py-3 text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500 transition-all placeholder:text-gray-400"
                 autoFocus
-                onKeyDown={async e => {
-                  if (e.key === 'Enter' && renameModal) {
-                     setLoading(true);
-                     const currentPath = pathStack.map(f => f.name).join('/');
-                     await renameItem(renameModal.item, renameModal.newName, currentPath);
-                     closeRenameModal();
-                     setLoading(false);
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void submitRename();
                   }
                   if (e.key === 'Escape') closeRenameModal();
                 }}
@@ -7798,24 +7845,18 @@ export const DriveUI: React.FC = () => {
             </div>
             <div className="px-6 py-4 bg-gray-50 dark:bg-gray-800/20 border-t border-gray-100 dark:border-gray-800 flex justify-end gap-3">
               <button
+                type="button"
                 onClick={closeRenameModal}
                 className="px-4 py-2 text-sm font-medium text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700/50 rounded-lg transition-colors"
               >
                 Cancel
               </button>
               <button
-                onClick={async () => {
-                   if (!renameModal) return;
-                   setLoading(true);
-                   const currentPath = pathStack.map(f => f.name).join('/');
-                   await renameItem(renameModal.item, renameModal.newName, currentPath);
-                   closeRenameModal();
-                   setLoading(false);
-                }}
-                disabled={!renameModal?.newName.trim() || loading || renameModal?.newName === renameModal?.item.item.name}
+                type="button"
+                onClick={() => void submitRename()}
+                disabled={!renameModal?.newName.trim() || renameModal?.newName.trim() === renameModal?.item.item.name}
                 className="px-6 py-2 text-sm font-medium bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
               >
-                {loading && <Loader2 className="w-4 h-4 animate-spin" />}
                 Rename
               </button>
             </div>

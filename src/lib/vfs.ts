@@ -5,6 +5,7 @@ import { putMessages, getCachedEntry, waitForThumbIdle } from './msgCache';
 import { gate } from './tgGate';
 import { resolveTelegramEntity, saveChannelAccessHash } from './telegramEntity';
 import { ensureTelegramConnected } from './dcSenderPool';
+import { aliasThumbUrl } from './thumbQueue';
 
 const VALIDATE_INTERVAL_MS = 15000;
 const HISTORY_PAGE = 100;
@@ -18,6 +19,21 @@ const FOLDER_BUCKET_STALE_MS = 45000;
 
 const activeBackfillJobs = new Set<string>();
 const activeSubfolderSyncs = new Map<string, Promise<number>>();
+const recentFolderMutations = new Map<string, number>();
+const MUTATION_FRESH_MS = 12000;
+
+const markFolderMutated = (channelId: string, folderId: string) => {
+  if (!channelId || !folderId) return;
+  recentFolderMutations.set(`${channelId}:${folderId}`, Date.now());
+};
+
+const wasFolderRecentlyMutated = (channelId: string, folderId: string): boolean => {
+  const ts = recentFolderMutations.get(`${channelId}:${folderId}`);
+  if (!ts) return false;
+  if (Date.now() - ts < MUTATION_FRESH_MS) return true;
+  recentFolderMutations.delete(`${channelId}:${folderId}`);
+  return false;
+};
 
 export const isChannelBackfilling = (channelId: string): boolean => activeBackfillJobs.has(String(channelId));
 
@@ -1359,11 +1375,18 @@ export const syncSubfolderOnDemand = async (
 
       // Step 1: Instant < 3ms local hydration from per-folder IndexedDB bucket!
       const bucket = await loadFolderBucket(channelIdStr, targetFolderId);
-      if (bucket && bucket.files.length > 0) {
-        applyFilesToSubfolderNode(bucket.files, bucket.complete);
-        onUpdate();
-        // If bucket is fresh & complete and not forced, return immediately (0 network!)
-        if (!opts?.forceRefresh && bucket.complete && Date.now() - bucket.syncedAt < FOLDER_BUCKET_STALE_MS) {
+      if (bucket) {
+        if (bucket.files.length > 0 || bucket.complete) {
+          applyFilesToSubfolderNode(bucket.files, bucket.complete);
+          onUpdate();
+        }
+        // Skip Telegram search if bucket is fresh, OR if a local move/copy/delete/rename just updated it
+        // (prevents Telegram's 1-3s search index lag from overwriting newly moved/copied files!)
+        if (
+          !opts?.forceRefresh &&
+          (wasFolderRecentlyMutated(channelIdStr, targetFolderId) ||
+            (bucket.complete && Date.now() - bucket.syncedAt < FOLDER_BUCKET_STALE_MS))
+        ) {
           return bucket.files.length;
         }
       }
@@ -2255,6 +2278,7 @@ export const applyCacheDelete = async (
 
     const db = await getDb();
     for (const fid of touchedBucketIds) {
+      markFolderMutated(chanId, fid);
       const key = folderBucketKey(chanId, fid);
       if (deletedFolderIds.has(fid)) {
         await db.delete(FOLDER_STORE_NAME, key);
@@ -2346,6 +2370,7 @@ export const applyCacheMoveOrCopy = async (opts: {
       }
 
       for (const fid of srcBucketIds) {
+        markFolderMutated(srcChanId, fid);
         const bucket = await loadFolderBucket(srcChanId, fid);
         if (bucket) {
           const nextFiles = bucket.files.filter(
@@ -2435,14 +2460,28 @@ export const applyCacheMoveOrCopy = async (opts: {
           if (p.messageId > dstCache.lastMessageId) dstCache.lastMessageId = p.messageId;
         }
 
+        const oldDate = entry.file.date || 0;
+        const nextDate = sameChannel && opts.action === 'move' ? oldDate : Math.floor(Date.now() / 1000);
         const updatedFile: VirtualFile = {
           ...entry.file,
           id: `${dstChanFolderId}/${fullPath}`,
           path: fullPath,
           pId: newPId,
           parts: nextParts,
-          date: Math.floor(Date.now() / 1000),
+          date: nextDate,
         };
+
+        // Alias cached thumbnail from old part key/date to new part key/date so destination renders in 0ms!
+        const oldParts = entry.file.parts || [];
+        for (let idx = 0; idx < nextParts.length; idx++) {
+          const op = oldParts[idx] || oldParts[0];
+          const np = nextParts[idx];
+          if (!op || !np) continue;
+          const oldUrl1 = `/thumb/${encodeURIComponent(op.channelId ? `${op.channelId}_${op.messageId}` : op.messageId)}?v=${oldDate}`;
+          const oldUrl2 = `/thumb/${encodeURIComponent(srcChanId ? `${srcChanId}_${op.messageId}` : op.messageId)}?v=${oldDate}`;
+          const newUrl = `/thumb/${encodeURIComponent(np.channelId ? `${np.channelId}_${np.messageId}` : np.messageId)}?v=${nextDate}`;
+          aliasThumbUrl([oldUrl1, oldUrl2], newUrl);
+        }
 
         if (opts.globalFilesMap) {
           opts.globalFilesMap[updatedFile.id] = updatedFile;
@@ -2487,6 +2526,7 @@ export const applyCacheMoveOrCopy = async (opts: {
 
       // Persist destination per-folder buckets immediately
       for (const [fid, incoming] of filesByDstBucket.entries()) {
+        markFolderMutated(dstChanId, fid);
         const existing = await loadFolderBucket(dstChanId, fid);
         const merged = dedupeCachedFiles([...(existing?.files || []), ...incoming]);
         await saveFolderBucket(dstChanId, fid, merged, existing?.complete ?? true);
@@ -2512,6 +2552,7 @@ export const applyCacheRename = async (
   item: { type: 'file' | 'folder'; item: any },
   newName: string,
   globalFilesMap?: { [path: string]: VirtualFile },
+  newParts?: VirtualFile['parts'],
 ) => {
   const chanId = normChanId(channelId);
   const cleanName = newName.trim();
@@ -2523,7 +2564,9 @@ export const applyCacheRename = async (
       const file: VirtualFile = item.item;
       const oldId = file.id;
       const oldPath = file.path;
-      const msgIds = new Set((file.parts || []).map((p) => Number(p.messageId)));
+      const oldDate = file.date || 0;
+      const oldParts = [...(file.parts || [])];
+      const msgIds = new Set(oldParts.map((p) => Number(p.messageId)));
       const dirPart = oldPath.includes('/') ? oldPath.slice(0, oldPath.lastIndexOf('/')) : '';
       const nextPath = dirPart ? `${dirPart}/${cleanName}` : cleanName;
       const chanPrefix = channelFolder?.id || chanId;
@@ -2533,7 +2576,21 @@ export const applyCacheRename = async (
         f.name = cleanName;
         f.path = nextPath;
         f.id = nextId;
+        if (newParts && newParts.length > 0) {
+          f.parts = newParts;
+        }
       };
+
+      if (newParts && newParts.length > 0) {
+        for (let idx = 0; idx < newParts.length; idx++) {
+          const op = oldParts[idx] || oldParts[0];
+          const np = newParts[idx];
+          if (!op || !np) continue;
+          const oldUrl = `/thumb/${encodeURIComponent(op.channelId ? `${op.channelId}_${op.messageId}` : op.messageId)}?v=${oldDate}`;
+          const newUrl = `/thumb/${encodeURIComponent(np.channelId ? `${np.channelId}_${np.messageId}` : np.messageId)}?v=${oldDate}`;
+          aliasThumbUrl([oldUrl], newUrl);
+        }
+      }
 
       applyToFileObj(file);
       if (globalFilesMap) {
@@ -2575,6 +2632,7 @@ export const applyCacheRename = async (
       }
 
       if (resolvedBucketPId && resolvedBucketPId !== 'root') {
+        markFolderMutated(chanId, resolvedBucketPId);
         const bucket = await loadFolderBucket(chanId, resolvedBucketPId);
         if (bucket) {
           for (const f of bucket.files) {

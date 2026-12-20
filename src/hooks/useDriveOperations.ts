@@ -90,6 +90,7 @@ export type DriveMutationSummary =
       item: { type: 'file' | 'folder'; item: any };
       newName: string;
       isRootChannelRename?: boolean;
+      newParts?: VirtualFile['parts'];
     };
 
 export const useDriveOperations = (
@@ -802,43 +803,92 @@ export const useDriveOperations = (
     try {
       if (item.type === 'file') {
         const file = item.item;
+        const updatedParts: VirtualFile['parts'] = [];
         for (const p of file.parts) {
            const chan = p.channelId || 'me';
            affectedChannels.add(String(chan));
            
            const peer = chan === 'me' ? 'me' : await client.getInputEntity(chan);
-           const msgs = await client.getMessages(peer, { ids: [p.messageId] });
+           const msgs: any[] = await gate(1, () => client.getMessages(peer, { ids: [p.messageId] }) as any);
            const msg = msgs && msgs.length > 0 ? msgs[0] : null;
-           if (!msg || !msg.message) continue;
+           if (!msg) {
+             updatedParts.push(p);
+             continue;
+           }
            
-           const meta = parseMetadata(msg.message);
-           if (!meta) continue;
+           const meta: any = parseMetadata(msg.message) || {
+             n: file.name,
+             pId: file.pId || 'root',
+             t: file.mimeType?.startsWith('video/') ? 'video' : (file.mimeType?.startsWith('audio/') ? 'audio' : (file.mimeType?.startsWith('image/') ? 'image' : 'file')),
+             p: p.partNum || 1,
+             tp: file.parts?.length || 1,
+             s: p.size || file.size || 0,
+           };
            
-           meta.n = newName; // Update name in meta
+           meta.n = newName;
            if (!meta.pId) {
-               // Migrate legacy to new schema during rename
-               const pathParts = (meta.path || '').split('/');
-               pathParts.pop(); // remove old filename
-               const oldDir = pathParts.join('/');
-               meta.pId = oldDir === '' ? 'root' : oldDir; // Note: oldDir doesn't perfectly map to folder IDs, but 'root' does
-               // Actually, it's safer to just set pId to the current context's folder ID
-               const parentFolderId = file.id.split('/').slice(1, -1).join('/'); // 'chanId/folder1/file' -> 'folder1'
+               const parentFolderId = file.id.split('/').slice(1, -1).join('/');
                meta.pId = parentFolderId || 'root';
                delete meta.path;
            }
            const newCaption = buildTelegramCaption(newName, meta);
-           
-           await client.invoke(new Api.messages.EditMessage({
-              peer: peer,
-              id: p.messageId,
-              message: newCaption
-           }));
+
+           try {
+             await gate(1, () => client.invoke(new Api.messages.EditMessage({
+                peer: peer,
+                id: p.messageId,
+                message: newCaption
+             })));
+             updatedParts.push(p);
+           } catch (editErr: any) {
+             const errMsg = String(editErr?.errorMessage || editErr?.message || editErr);
+             // Older Telegram messages (>48h) or bot-sent messages cannot be edited in-place;
+             // fall back to instant server-side media copy with updated caption + delete old message.
+             if (
+               errMsg.includes('MESSAGE_EDIT_TIME_EXPIRED') ||
+               errMsg.includes('CHAT_ADMIN_REQUIRED') ||
+               errMsg.includes('INLINE_BOT_REQUIRED') ||
+               errMsg.includes('MESSAGE_AUTHOR_REQUIRED')
+             ) {
+               const randomId = bigInt(Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)) as any;
+               const sentResult: any = msg.media
+                 ? await gate(1, () => client.invoke(new Api.messages.SendMedia({
+                     peer,
+                     media: msg.media,
+                     message: newCaption,
+                     randomId,
+                   })))
+                 : await gate(1, () => client.invoke(new Api.messages.SendMessage({
+                     peer,
+                     message: newCaption,
+                     randomId,
+                   })));
+               const newMsgId = extractSentMsgId(sentResult);
+               if (newMsgId) {
+                 try {
+                   if (String(chan) === 'me') {
+                     await gate(1, () => client.invoke(new Api.messages.DeleteMessages({ id: [p.messageId], revoke: true })));
+                   } else {
+                     await gate(1, () => client.invoke(new Api.channels.DeleteMessages({ channel: peer, id: [p.messageId] })));
+                   }
+                 } catch {}
+                 updatedParts.push({ ...p, messageId: newMsgId });
+               } else {
+                 updatedParts.push(p);
+               }
+             } else if (errMsg.includes('MESSAGE_NOT_MODIFIED')) {
+               updatedParts.push(p);
+             } else {
+               throw editErr;
+             }
+           }
         }
         onComplete(affectedChannels, undefined, {
           type: 'rename',
           channelId: Array.from(affectedChannels)[0] || '',
           item,
           newName,
+          newParts: updatedParts,
         });
         return true;
       } else {

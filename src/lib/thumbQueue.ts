@@ -38,6 +38,37 @@ export const getThumbMemoryUrl = (url: string): string | undefined => {
   return hit;
 };
 
+/**
+ * Alias an existing cached thumbnail (RAM + CacheStorage) to a new URL after move/copy/rename
+ * so destination folder cards render in 0ms without re-downloading from Telegram.
+ */
+export const aliasThumbUrl = (oldUrls: string[], newUrl: string) => {
+  if (!newUrl || !oldUrls || oldUrls.length === 0) return;
+  for (const oldUrl of oldUrls) {
+    if (!oldUrl || oldUrl === newUrl) continue;
+    const mem = memBlobUrls.get(oldUrl);
+    if (mem) {
+      rememberThumbMemoryUrl(newUrl, mem);
+      break;
+    }
+  }
+  void openCache().then(async (cache) => {
+    if (!cache) return;
+    try {
+      const already = await cache.match(newUrl);
+      if (already && already.ok) return;
+      for (const oldUrl of oldUrls) {
+        if (!oldUrl || oldUrl === newUrl) continue;
+        const match = await cache.match(oldUrl);
+        if (match && match.ok) {
+          await cache.put(newUrl, match.clone());
+          break;
+        }
+      }
+    } catch {}
+  });
+};
+
 const rememberThumbMemoryUrl = (url: string, blobUrl: string) => {
   if (!url || !blobUrl) return;
   const prev = memBlobUrls.get(url);
