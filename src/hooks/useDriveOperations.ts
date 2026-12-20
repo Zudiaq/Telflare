@@ -10,6 +10,7 @@ import { parseMetadata, parseMetadataList } from '../lib/vfs';
 import bigInt from 'big-integer';
 import { gate, getFloodWaitSeconds } from '../lib/tgGate';
 import { getActiveTelegramClient } from '../lib/telegram';
+import { ensureTelegramConnected } from '../lib/dcSenderPool';
 
 const channelKey = (channel: any): string => (
   channel && typeof channel === 'object'
@@ -29,7 +30,7 @@ export type Operation = {
   progress: number;
   total: number;
   current?: number;
-  type: 'copy' | 'move' | 'delete';
+  type: 'copy' | 'move' | 'delete' | 'rename';
   status: 'running' | 'done' | 'error';
   phase?: OperationPhase;
   statusText?: string;
@@ -43,6 +44,18 @@ type PasteOptions = {
 
 const floodWaitSeconds = (error: any): number => {
   return getFloodWaitSeconds(error);
+};
+
+const isTransientDisconnectError = (error: any): boolean => {
+  const msg = String(error?.errorMessage || error?.message || error || '').toLowerCase();
+  return (
+    msg.includes('not connected') ||
+    msg.includes('connection') ||
+    msg.includes('timeout') ||
+    msg.includes('broken') ||
+    msg.includes('websocket') ||
+    msg.includes('econnreset')
+  );
 };
 
 const extractSentMsgId = (res: any): number | undefined => {
@@ -108,6 +121,40 @@ export const useDriveOperations = (
       })
     : null;
   const [operations, setOperations] = useState<Operation[]>([]);
+
+  const invokeReliable = useCallback(async <T,>(
+    fn: () => Promise<T>,
+    onFloodWait?: (seconds: number, attempt: number) => void | Promise<void>,
+  ): Promise<T> => {
+    let reconnectAttempts = 0;
+    let floodAttempt = 0;
+    while (true) {
+      try {
+        return await gate(1, async () => {
+          if (client) await ensureTelegramConnected(client as any);
+          return fn();
+        });
+      } catch (error) {
+        const seconds = floodWaitSeconds(error);
+        if (seconds > 0) {
+          floodAttempt++;
+          if (onFloodWait) {
+            await onFloodWait(seconds, floodAttempt);
+          } else {
+            await new Promise(r => setTimeout(r, Math.min(seconds + 1, 30) * 1000));
+          }
+          continue;
+        }
+        if (isTransientDisconnectError(error) && reconnectAttempts < 2) {
+          reconnectAttempts++;
+          if (client) await ensureTelegramConnected(client as any).catch(() => {});
+          await new Promise(r => setTimeout(r, 350 * reconnectAttempts));
+          continue;
+        }
+        throw error;
+      }
+    }
+  }, [client]);
 
   const flattenItems = (items: { type: 'file' | 'folder', item: any }[]) => {
     const files: VirtualFile[] = [];
@@ -192,10 +239,10 @@ export const useDriveOperations = (
         for (let i = 0; i < msgIds.length; i += chunkSize) {
           const chunk = msgIds.slice(i, i + chunkSize);
           if (chanId === 'me') {
-            await client.invoke(new Api.messages.DeleteMessages({ id: chunk, revoke: true }));
+            await invokeReliable(() => client.invoke(new Api.messages.DeleteMessages({ id: chunk, revoke: true })));
           } else {
-            const peer = await client.getInputEntity(chanId);
-            await client.invoke(new Api.channels.DeleteMessages({ channel: peer, id: chunk }));
+            const peer = await invokeReliable<any>(() => client.getInputEntity(chanId));
+            await invokeReliable(() => client.invoke(new Api.channels.DeleteMessages({ channel: peer, id: chunk })));
           }
         }
       } catch (e) {
@@ -216,8 +263,8 @@ export const useDriveOperations = (
     
     for (const chanId of channelsToDelete) {
       try {
-        const peer = await client.getInputEntity(chanId);
-        await client.invoke(new Api.channels.DeleteChannel({ channel: peer }));
+        const peer = await invokeReliable<any>(() => client.getInputEntity(chanId));
+        await invokeReliable(() => client.invoke(new Api.channels.DeleteChannel({ channel: peer })));
       } catch (e) {
         console.error("Failed to delete channel", e);
       }
@@ -235,7 +282,7 @@ export const useDriveOperations = (
       setOperations(prev => prev.filter(o => o.id !== opId || o.status === 'running'));
     }, 4500);
     onComplete(affectedChannels, channelsToDelete, { type: 'delete', items });
-  }, [client, onComplete]);
+  }, [client, onComplete, invokeReliable]);
 
   const pasteItems = useCallback(async (
     action: 'copy' | 'move',
@@ -251,18 +298,8 @@ export const useDriveOperations = (
       if (totalItems === 0) return true;
   
       const opId = Math.random().toString(36).substring(7);
-      const request = <T,>(fn: () => Promise<T>) => gate(1, fn);
-      const requestWithFloodRetry = async <T,>(fn: () => Promise<T>): Promise<T> => {
-        while (true) {
-          try {
-            return await request(fn);
-          } catch (error) {
-            const seconds = floodWaitSeconds(error);
-            if (!seconds) throw error;
-            await options?.onFloodWait?.(seconds, 1);
-          }
-        }
-      };
+      const requestWithFloodRetry = <T,>(fn: () => Promise<T>): Promise<T> =>
+        invokeReliable(fn, options?.onFloodWait);
       const opName = items.length === 1 ? items[0].item.name : `${items.length} items`;
       
       if (!options?.suppressOperation) {
@@ -799,17 +836,33 @@ export const useDriveOperations = (
   ) => {
     if (!client || !newName.trim()) return false;
     const affectedChannels = new Set<string>();
-    
+    const opId = Math.random().toString(36).substring(7);
+    const oldDisplayName = item.item?.name || 'item';
+
+    setOperations(prev => [...prev, {
+      id: opId,
+      name: `${oldDisplayName} → ${newName}`,
+      progress: 25,
+      current: 0,
+      total: 1,
+      type: 'rename',
+      status: 'running',
+      phase: 'transferring',
+      statusText: `Syncing rename to Telegram...`
+    }]);
+
     try {
       if (item.type === 'file') {
         const file = item.item;
         const updatedParts: VirtualFile['parts'] = [];
-        for (const p of file.parts) {
+        const totalParts = Math.max(1, file.parts?.length || 1);
+        for (let idx = 0; idx < (file.parts?.length || 0); idx++) {
+           const p = file.parts[idx];
            const chan = p.channelId || 'me';
            affectedChannels.add(String(chan));
            
-           const peer = chan === 'me' ? 'me' : await client.getInputEntity(chan);
-           const msgs: any[] = await gate(1, () => client.getMessages(peer, { ids: [p.messageId] }) as any);
+           const peer = await invokeReliable(() => resolvePeer(client, chan));
+           const msgs: any[] = await invokeReliable(() => client.getMessages(peer, { ids: [p.messageId] }) as any);
            const msg = msgs && msgs.length > 0 ? msgs[0] : null;
            if (!msg) {
              updatedParts.push(p);
@@ -821,7 +874,7 @@ export const useDriveOperations = (
              pId: file.pId || 'root',
              t: file.mimeType?.startsWith('video/') ? 'video' : (file.mimeType?.startsWith('audio/') ? 'audio' : (file.mimeType?.startsWith('image/') ? 'image' : 'file')),
              p: p.partNum || 1,
-             tp: file.parts?.length || 1,
+             tp: totalParts,
              s: p.size || file.size || 0,
            };
            
@@ -834,7 +887,7 @@ export const useDriveOperations = (
            const newCaption = buildTelegramCaption(newName, meta);
 
            try {
-             await gate(1, () => client.invoke(new Api.messages.EditMessage({
+             await invokeReliable(() => client.invoke(new Api.messages.EditMessage({
                 peer: peer,
                 id: p.messageId,
                 message: newCaption
@@ -852,13 +905,13 @@ export const useDriveOperations = (
              ) {
                const randomId = bigInt(Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)) as any;
                const sentResult: any = msg.media
-                 ? await gate(1, () => client.invoke(new Api.messages.SendMedia({
+                 ? await invokeReliable(() => client.invoke(new Api.messages.SendMedia({
                      peer,
                      media: msg.media,
                      message: newCaption,
                      randomId,
                    })))
-                 : await gate(1, () => client.invoke(new Api.messages.SendMessage({
+                 : await invokeReliable(() => client.invoke(new Api.messages.SendMessage({
                      peer,
                      message: newCaption,
                      randomId,
@@ -867,9 +920,9 @@ export const useDriveOperations = (
                if (newMsgId) {
                  try {
                    if (String(chan) === 'me') {
-                     await gate(1, () => client.invoke(new Api.messages.DeleteMessages({ id: [p.messageId], revoke: true })));
+                     await invokeReliable(() => client.invoke(new Api.messages.DeleteMessages({ id: [p.messageId], revoke: true })));
                    } else {
-                     await gate(1, () => client.invoke(new Api.channels.DeleteMessages({ channel: peer, id: [p.messageId] })));
+                     await invokeReliable(() => client.invoke(new Api.channels.DeleteMessages({ channel: peer, id: [p.messageId] })));
                    }
                  } catch {}
                  updatedParts.push({ ...p, messageId: newMsgId });
@@ -882,6 +935,10 @@ export const useDriveOperations = (
                throw editErr;
              }
            }
+           setOperations(prev => prev.map(o => o.id === opId ? {
+             ...o,
+             progress: Math.min(95, Math.round(((idx + 1) / totalParts) * 95)),
+           } : o));
         }
         onComplete(affectedChannels, undefined, {
           type: 'rename',
@@ -890,16 +947,19 @@ export const useDriveOperations = (
           newName,
           newParts: updatedParts,
         });
+        setOperations(prev => prev.map(o => o.id === opId ? {
+          ...o, status: 'done', phase: 'done', progress: 100, current: 1, statusText: 'Renamed successfully'
+        } : o));
+        setTimeout(() => setOperations(prev => prev.filter(o => o.id !== opId || o.status === 'running')), 3000);
         return true;
       } else {
         const folder = item.item;
         if (folder.channelId && folder.id === String(folder.channelId)) {
-           // Root Channel Rename
-           const peer = await client.getInputEntity(folder.channelId);
-           await client.invoke(new Api.channels.EditTitle({
+           const peer = await invokeReliable<any>(() => client.getInputEntity(folder.channelId));
+           await invokeReliable(() => client.invoke(new Api.channels.EditTitle({
               channel: peer,
               title: newName
-           }));
+           })));
            affectedChannels.add(String(folder.channelId));
            onComplete(affectedChannels, undefined, {
              type: 'rename',
@@ -908,25 +968,28 @@ export const useDriveOperations = (
              newName,
              isRootChannelRename: true,
            });
+           setOperations(prev => prev.map(o => o.id === opId ? {
+             ...o, status: 'done', phase: 'done', progress: 100, current: 1, statusText: 'Renamed successfully'
+           } : o));
+           setTimeout(() => setOperations(prev => prev.filter(o => o.id !== opId || o.status === 'running')), 3000);
            return true;
         } else if (folder.msgId) {
-           // Virtual Folder Rename
            const chan = folder.channelId || 'me';
            affectedChannels.add(String(chan));
-           const peer = chan === 'me' ? 'me' : await client.getInputEntity(chan);
+           const peer = await invokeReliable(() => resolvePeer(client, chan));
            
-           const msgs = await client.getMessages(peer, { ids: [folder.msgId] });
+           const msgs: any[] = await invokeReliable(() => client.getMessages(peer, { ids: [folder.msgId] }) as any);
            const msg = msgs && msgs.length > 0 ? msgs[0] : null;
            if (msg && msg.message) {
                const meta = parseMetadata(msg.message);
                if (meta) {
                   meta.n = newName;
                   const newCaption = `📁 **Directory:** \`${newName}\`\n\n\`${JSON.stringify(meta)}\``;
-                  await client.invoke(new Api.messages.EditMessage({
+                  await invokeReliable(() => client.invoke(new Api.messages.EditMessage({
                      peer: peer,
                      id: folder.msgId,
                      message: newCaption
-                  }));
+                  })));
                }
            }
            onComplete(affectedChannels, undefined, {
@@ -935,15 +998,24 @@ export const useDriveOperations = (
              item,
              newName,
            });
+           setOperations(prev => prev.map(o => o.id === opId ? {
+             ...o, status: 'done', phase: 'done', progress: 100, current: 1, statusText: 'Renamed successfully'
+           } : o));
+           setTimeout(() => setOperations(prev => prev.filter(o => o.id !== opId || o.status === 'running')), 3000);
            return true;
         }
+        setOperations(prev => prev.filter(o => o.id !== opId));
         return false;
       }
     } catch (e) {
       console.error("Failed to rename", e);
+      setOperations(prev => prev.map(o => o.id === opId ? {
+        ...o, status: 'error', phase: 'error', progress: 100, statusText: 'Rename failed — rolled back'
+      } : o));
+      setTimeout(() => setOperations(prev => prev.filter(o => o.id !== opId || o.status === 'running')), 4000);
       return false;
     }
-  }, [client, onComplete]);
+  }, [client, onComplete, invokeReliable]);
 
   const clearDoneOperations = useCallback(() => {
     setOperations(prev => prev.filter(o => o.status === 'running'));

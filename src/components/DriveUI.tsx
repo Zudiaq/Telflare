@@ -2691,7 +2691,7 @@ export const DriveUI: React.FC = () => {
   }, [activeFile, playTrack]);
   const [renameModal, setRenameModal] = useState<{ item: any, newName: string } | null>(null);
   const [isClosingRenameModal, setIsClosingRenameModal] = useState(false);
-  const isRenamingRef = useRef(false);
+  const pendingRenamesRef = useRef<Set<string>>(new Set());
   const renameCloseTimerRef = useRef<number | null>(null);
   const openSettingsModal = () => {
     if (settingsCloseTimerRef.current !== null) {
@@ -2734,43 +2734,45 @@ export const DriveUI: React.FC = () => {
   };
 
   const submitRename = async () => {
-    if (!renameModal || isRenamingRef.current) return;
-    const cleanName = renameModal.newName.trim();
-    if (!cleanName || cleanName === renameModal.item?.item?.name) return;
-
-    isRenamingRef.current = true;
+    if (!renameModal) return;
     const targetEntry = renameModal.item;
+    const itemKey = String(targetEntry?.item?.id || targetEntry?.item?.folderId || '');
+    const cleanName = renameModal.newName.trim();
+    if (!cleanName || cleanName === targetEntry?.item?.name) return;
+    if (itemKey && pendingRenamesRef.current.has(itemKey)) return;
+
+    if (itemKey) pendingRenamesRef.current.add(itemKey);
     const currentPath = pathStack.map(f => f.name).join('/');
-    // Close modal immediately so Enter/double-click never re-opens or double-submits
+    const prevSnapshot = {
+      name: targetEntry.item.name,
+      path: targetEntry.item.path,
+      id: targetEntry.item.id,
+    };
+
+    // Close modal immediately so consecutive renames of other files work seamlessly
     closeRenameModal();
 
-    // Optimistic 0ms UI + cache rename before waiting on Telegram RPC
-    const rootFolder = pathStackRef.current[0] || pathStack[0];
-    const rawChanId = targetEntry.type === 'file'
-      ? (targetEntry.item?.parts?.[0]?.channelId || pathStackRef.current[1]?.channelId || zudRootChannelId)
-      : (targetEntry.item?.channelId || pathStackRef.current[1]?.channelId);
-    const chanIdStr = String(rawChanId?.value ?? rawChanId ?? '');
-    const chanFolder = rootFolder ? Object.values(rootFolder.folders).find(
-      f => channelNumericId(String(f.channelId || f.id)) === channelNumericId(chanIdStr) || String(f.id) === chanIdStr
-    ) : undefined;
-    const isRootChan = targetEntry.type === 'folder' && targetEntry.item?.channelId && targetEntry.item?.id === String(targetEntry.item.channelId);
-
-    if (!isRootChan && chanIdStr) {
-      await applyCacheRename(chanIdStr, chanFolder, targetEntry, cleanName, filesMapRef.current);
-      syncFolderStack();
-    }
+    // In-memory-only optimistic display (NEVER write unconfirmed state to IndexedDB!)
+    // IndexedDB is committed strictly after Telegram confirms inside onComplete -> applyCacheRename.
+    targetEntry.item.name = cleanName;
+    syncFolderStack();
 
     try {
       const ok = await renameItem(targetEntry, cleanName, currentPath);
       if (!ok) {
+        // Roll back in-memory optimistic label if Telegram rejected or disconnected
+        targetEntry.item.name = prevSnapshot.name;
+        targetEntry.item.path = prevSnapshot.path;
+        targetEntry.item.id = prevSnapshot.id;
+        syncFolderStack();
         setToastMessage({
           title: 'Rename Failed',
-          message: `Could not rename "${targetEntry.item?.name || 'item'}" on Telegram.`,
+          message: `Could not rename "${prevSnapshot.name}" on Telegram. Reverted safely.`,
           type: 'error',
         });
       }
     } finally {
-      isRenamingRef.current = false;
+      if (itemKey) pendingRenamesRef.current.delete(itemKey);
     }
   };
 
@@ -3279,6 +3281,18 @@ export const DriveUI: React.FC = () => {
       refreshChannel(String(chanId));
     });
   });
+  // Protect in-flight mutations (rename/move/copy/delete) from accidental tab refresh
+  const hasRunningOperations = operations.some(op => op.status === 'running');
+  useEffect(() => {
+    if (!hasRunningOperations) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasRunningOperations]);
+
   pasteItemsRef.current = pasteItems;
   useEffect(() => {
     if (!searchQuery || !pathStack[0]) {
@@ -7146,7 +7160,7 @@ export const DriveUI: React.FC = () => {
                     <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
                   )}
                   <span className="text-xs sm:text-sm font-bold text-gray-800 dark:text-gray-100 truncate capitalize">
-                    {op.phase === 'locating' ? 'Locating' : op.type === 'copy' ? 'Copying' : op.type === 'move' ? 'Moving' : 'Deleting'} {op.name}
+                    {op.phase === 'locating' ? 'Locating' : op.type === 'copy' ? 'Copying' : op.type === 'move' ? 'Moving' : op.type === 'rename' ? 'Renaming' : 'Deleting'} {op.name}
                   </span>
                 </div>
                 {op.status === 'running' ? (
