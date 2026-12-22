@@ -19,6 +19,7 @@ const FOLDER_BUCKET_STALE_MS = 45000;
 
 const activeBackfillJobs = new Set<string>();
 const activeSubfolderSyncs = new Map<string, Promise<number>>();
+const activeChannelSyncs = new Map<string, Promise<void>>();
 const recentFolderMutations = new Map<string, number>();
 const MUTATION_FRESH_MS = 12000;
 
@@ -758,18 +759,39 @@ export const insertFileIntoFolderTree = (
     }
     currentFolder = currentFolder.folders[folderName];
   }
+  const fileMsgIds = (file.parts || []).map(p => Number(p.messageId)).filter(id => id > 0);
   if (seenByFolder) {
     let seen = seenByFolder.get(currentFolder);
     if (!seen) {
       seen = new Set<string>();
+      // Seed with any already-present files (e.g. preserved lazy subfolder files) to prevent duplication!
+      for (const existing of currentFolder.files) {
+        seen.add(`id:${existing.id}`);
+        for (const p of existing.parts || []) {
+          if (p.messageId) seen.add(`msg:${p.messageId}`);
+        }
+      }
       seenByFolder.set(currentFolder, seen);
     }
-    if (!seen.has(file.id)) {
-      seen.add(file.id);
+    const alreadySeen =
+      seen.has(`id:${file.id}`) ||
+      fileMsgIds.some(mid => seen!.has(`msg:${mid}`));
+    if (!alreadySeen) {
+      seen.add(`id:${file.id}`);
+      for (const mid of fileMsgIds) seen.add(`msg:${mid}`);
       currentFolder.files.push(file);
     }
-  } else if (!currentFolder.files.some(f => f.id === file.id)) {
-    currentFolder.files.push(file);
+  } else {
+    const existingIdx = currentFolder.files.findIndex(
+      f =>
+        f.id === file.id ||
+        (fileMsgIds.length > 0 && (f.parts || []).some(p => fileMsgIds.includes(Number(p.messageId))))
+    );
+    if (existingIdx === -1) {
+      currentFolder.files.push(file);
+    } else {
+      currentFolder.files[existingIdx] = file;
+    }
   }
 };
 
@@ -838,22 +860,42 @@ export const markFoldersLoaded = (folder: VirtualFolder) => {
 const dedupeCachedFiles = (files: VirtualFile[]): VirtualFile[] => {
   if (!files || files.length === 0) return [];
   const byId = new Map<string, VirtualFile>();
+  const byMsgId = new Map<number, VirtualFile>();
+  const out: VirtualFile[] = [];
+
   for (const file of files) {
-    const existing = byId.get(file.id);
+    if (!file || !file.id) continue;
+    const cleanIncomingParts = sanitizeFileParts(file.parts || []);
+    let existing = byId.get(file.id);
     if (!existing) {
-      const cleanParts = sanitizeFileParts(file.parts || []);
-      if (cleanParts !== file.parts) {
-        byId.set(file.id, {
-          ...file,
-          parts: cleanParts,
-          size: cleanParts.reduce((sum, p) => sum + (p.size || 0), 0),
-        });
-      } else {
-        byId.set(file.id, file);
+      for (const p of cleanIncomingParts) {
+        if (p.messageId) {
+          const hit = byMsgId.get(Number(p.messageId));
+          if (hit) {
+            existing = hit;
+            break;
+          }
+        }
       }
+    }
+
+    if (!existing) {
+      const normalized = cleanIncomingParts !== file.parts
+        ? {
+            ...file,
+            parts: cleanIncomingParts,
+            size: cleanIncomingParts.reduce((sum, p) => sum + (p.size || 0), 0),
+          }
+        : file;
+      byId.set(normalized.id, normalized);
+      for (const p of normalized.parts || []) {
+        if (p.messageId) byMsgId.set(Number(p.messageId), normalized);
+      }
+      out.push(normalized);
       continue;
     }
-    const allParts = [...(existing.parts || []), ...(file.parts || [])];
+
+    const allParts = [...(existing.parts || []), ...cleanIncomingParts];
     const cleanParts = sanitizeFileParts(allParts);
     existing.parts = cleanParts;
     existing.size = cleanParts.reduce((total, part) => total + (part.size || 0), 0);
@@ -862,8 +904,20 @@ const dedupeCachedFiles = (files: VirtualFile[]): VirtualFile[] => {
     existing.duration = file.duration || existing.duration;
     existing.width = file.width || existing.width;
     existing.height = file.height || existing.height;
+    // Prefer a more specific resolved subfolder path over a root-only path
+    if (!existing.path.includes('/') && file.path.includes('/')) {
+      byId.delete(existing.id);
+      existing.path = file.path;
+      existing.id = file.id;
+      if (file.pId) existing.pId = file.pId;
+      byId.set(existing.id, existing);
+    }
+    byId.set(file.id, existing);
+    for (const p of existing.parts) {
+      if (p.messageId) byMsgId.set(Number(p.messageId), existing);
+    }
   }
-  return Array.from(byId.values());
+  return out;
 };
 
 export const hydrateChannelFromCache = (
@@ -881,7 +935,7 @@ export const hydrateChannelFromCache = (
       const node = stack.pop()!;
       if (node.folderId && (node.files.length > 0 || node.subfolderSynced)) {
         preservedLazySubfolders.set(String(node.folderId), {
-          files: node.files,
+          files: dedupeCachedFiles(node.files),
           subfolderSynced: node.subfolderSynced,
         });
       }
@@ -891,7 +945,6 @@ export const hydrateChannelFromCache = (
     }
   }
 
-  cached.files = dedupeCachedFiles(cached.files || []);
   channelFolder.files = [];
   channelFolder.folders = {};
   channelFolder.isLazyChannel = Boolean(cached.lazyMode);
@@ -916,8 +969,7 @@ export const hydrateChannelFromCache = (
     }
   }
 
-  // 2. Insert cached files in O(N) using O(1) folder lookup + WeakMap dedupe!
-  const seenByFolder = new WeakMap<VirtualFolder, Set<string>>();
+  // 2. Normalize paths BEFORE deduping so files whose parent folder arrived later merge cleanly!
   if (cached.files) {
     for (const file of cached.files) {
       if (file.pId && file.pId !== 'root') {
@@ -930,12 +982,18 @@ export const hydrateChannelFromCache = (
           }
         }
       }
-      if (globalFilesMap) {
-        globalFilesMap[file.id] = file;
-        globalFilesMap[file.path] = file;
-      }
-      insertFileIntoFolderTree(channelFolder, file, seenByFolder);
     }
+  }
+  cached.files = dedupeCachedFiles(cached.files || []);
+
+  // 3. Insert cached files in O(N) using O(1) folder lookup + seeded WeakMap dedupe!
+  const seenByFolder = new WeakMap<VirtualFolder, Set<string>>();
+  for (const file of cached.files) {
+    if (globalFilesMap) {
+      globalFilesMap[file.id] = file;
+      globalFilesMap[file.path] = file;
+    }
+    insertFileIntoFolderTree(channelFolder, file, seenByFolder);
   }
 
   channelFolder.serverTotalCount = cached.serverTotalCount;
@@ -1355,12 +1413,13 @@ export const syncSubfolderOnDemand = async (
         if (!subNode && resolvedDir) {
           subNode = insertFolderIntoTree(channelFolder, resolvedDir, undefined, targetFolderId);
         }
+        const cleanFiles = dedupeCachedFiles(files);
         if (subNode) {
-          subNode.files = files;
+          subNode.files = cleanFiles;
           subNode.isLoaded = true;
           if (markSynced) subNode.subfolderSynced = true;
         }
-        for (const f of files) {
+        for (const f of cleanFiles) {
           if (resolvedDir) {
             const nextPath = `${resolvedDir}/${f.name}`;
             if (f.path !== nextPath) {
@@ -1559,6 +1618,14 @@ export const syncChannelFiles = async (
     channelFolder.isLoaded = true;
     return;
   }
+
+  // Coalesce concurrent syncChannelFiles calls for the same channel to prevent race-condition duplicates
+  const existingSync = activeChannelSyncs.get(channelIdStr);
+  if (existingSync && !opts?.refreshDirectories) {
+    return existingSync;
+  }
+
+  const runSync = async () => {
 
   if (channelFolder.accessHash) {
     saveChannelAccessHash(channelIdStr, channelFolder.accessHash);
@@ -2134,6 +2201,15 @@ export const syncChannelFiles = async (
   if (opts?.validate !== false && !cached.lazyMode) {
     void validateCache();
   }
+  };
+
+  const syncPromise = runSync().finally(() => {
+    if (activeChannelSyncs.get(channelIdStr) === syncPromise) {
+      activeChannelSyncs.delete(channelIdStr);
+    }
+  });
+  activeChannelSyncs.set(channelIdStr, syncPromise);
+  return syncPromise;
 };
 
 /**

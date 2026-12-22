@@ -6673,7 +6673,20 @@ export const DriveUI: React.FC = () => {
                 return sortOrder === 'asc' ? cmp : -cmp;
               });
 
-              const sortedFiles = [...displayFolder.files].sort((a, b) => {
+              // Deduplicate displayFolder.files by id and primary messageId as a final UI safeguard
+              const uniqueDisplayFiles: VirtualFile[] = [];
+              const seenFileKeys = new Set<string>();
+              for (const f of displayFolder.files || []) {
+                if (!f) continue;
+                const primaryMsgId = f.parts?.[0]?.messageId;
+                const idKey = `id:${f.id}`;
+                const msgKey = primaryMsgId ? `msg:${f.parts?.[0]?.channelId || ''}:${primaryMsgId}` : '';
+                if (seenFileKeys.has(idKey) || (msgKey && seenFileKeys.has(msgKey))) continue;
+                seenFileKeys.add(idKey);
+                if (msgKey) seenFileKeys.add(msgKey);
+                uniqueDisplayFiles.push(f);
+              }
+              const sortedFiles = uniqueDisplayFiles.sort((a, b) => {
                 let cmp = 0;
                 if (sortMode === 'date') {
                   cmp = getFileTimestamp(a) - getFileTimestamp(b);
